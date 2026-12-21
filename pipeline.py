@@ -244,6 +244,208 @@ def _spec_value(label, value):
     return value
 
 
+def _pocket_phrase(phrase):
+    # Only supply the omitted noun for a counted pocket location.
+    match = re.fullmatch(
+        r"(one|two|three|four|five|six|\d+)"
+        r"((?: (?:side|front|back|waist|outer|inner|outside|inside|chest|lower|upper|"
+        r"vertical|horizontal|entry|patch|flap|welt|slant|slanted|hand|zippered|zip|"
+        r"small|large|buttoned|kangaroo|sleeve))*)(?: pockets?)?", phrase, re.I)
+    if not match or not (match[2] or re.search(r"\bpockets?$", phrase, re.I)):
+        return phrase
+    noun = "Pocket" if match[1].lower() in ("one", "1") else "Pockets"
+    return match[1] + match[2] + " " + noun
+
+
+# Corrections are field-specific. Never fuzzy-match names, quantities or codes.
+_SPEC_WORDS = {
+    "Material": "fabric leather polyester viscose cotton fleece denim satin velvet woolen woollen suede corduroy shearling faux genuine synthetic parachute nylon cashmere tweed canvas sherpa sequin sequins suiting spandex acrylic lambskin cowhide sheepskin fur quilted knitted linen rayon",
+    "Inner": "internal viscose lining fabric fleece satin silk polyester cotton sherpa shearling quilted padded mesh nylon breathable thermal synthetic rayon",
+    "Front": "closure zipper zippered button buttoned buttons fastening pullover toggle placket double single breasted asymmetrical snap magnetic concealed front style",
+    "Collar": "collar hooded detachable removable adjustable lapel notched peak peaked mandarin rounded neckline shirt stand spread pointed turndown funnel shawl ribbed knitted style",
+    "Pockets": "pocket pockets outside inside inner outer waist front chest side zippered zipper slanted vertical horizontal kangaroo buttoned patch flap",
+    "Sleeves": "sleeves sleeve length leather raglan full short sleeveless knitted ribbed elastic cuffs",
+    "Cuffs": "cuffs cuff knitted knit ribbed elastic elasticated adjustable buttoned buttons zipper zippered rounded straight style",
+    "Color": "black white blue grey gray green yellow orange purple maroon brown beige charcoal burgundy navy silver golden turquoise multicolor combination",
+}
+_SPEC_FIXES = {
+    "Material": {"jenuine":"genuine", "leathre":"leather", "polyster":"polyester",
+                 "deniem":"denim", "cottonn":"cotton"},
+    "Inner": {"visocse":"viscose", "viscosee":"viscose", "viscosefabric":"viscose fabric",
+              "viscoselining":"viscose lining", "innerlining":"inner lining"},
+    "Pockets": {"pokets":"pockets", "pocktes":"pockets", "pockt":"pocket",
+                "twoside":"two side", "twooutside":"two outside", "oneinside":"one inside"},
+    "Front": {"zipp":"zip", "zip":"zip", "ziper":"zipper", "buton":"button",
+              "frontzipper":"front zipper", "zipperclosure":"zipper closure"},
+    "Collar": {"laple":"lapel", "hodded":"hooded", "hoodedcollar":"hooded collar"},
+    "Cuffs": {"cuf":"cuff", "cufs":"cuffs", "knited":"knitted", "ribknit":"rib knit"},
+    "Sleeves": {"fulllength":"full length", "fullsleeves":"full sleeves"},
+    "Color": {"balck":"black", "blak":"black", "blu":"blue", "whte":"white", "navyblue":"navy blue"},
+}
+
+
+def _near_spec_word(token, vocabulary):
+    """One insertion, omission or adjacent transposition, only if unambiguous."""
+    if len(token) < 5 or len(token) > 24 or token in vocabulary:
+        return token
+    if token.endswith("s") and token[:-1] in vocabulary:
+        return token
+    candidates = set()
+    for target in vocabulary:
+        if len(target) < 5 or abs(len(target) - len(token)) > 1:
+            continue
+        if len(token) != len(target):
+            longer, shorter = sorted((token, target), key=len, reverse=True)
+            if any(longer[:i] + longer[i+1:] == shorter for i in range(len(longer))):
+                candidates.add(target)
+        elif any(token[:i] + token[i:i+2][::-1] + token[i+2:] == target
+                 for i in range(len(token)-1)):
+            candidates.add(target)
+    return next(iter(candidates)) if len(candidates) == 1 else token
+
+
+def _repair_spec_value(label, text):
+    words = _SPEC_WORDS.get(label, "").split()
+    fixes = _SPEC_FIXES.get(label, {})
+    def repair(m):
+        token = m.group()
+        key = token.lower()
+        if key in fixes:
+            return fixes[key]
+        if key in {"washed", "lining", "lined", "quilt", "button", "buttons", "pocket",
+                   "pockets", "length", "sleeve", "sleeves", "front", "cuffs", "knit",
+                   "cotton", "satin", "cream", "blues", "greens", "browns", "whites",
+                   "black", "blacks", "silky", "suede", "layer", "chain", "classic"}:
+            return token
+        corrected = _near_spec_word(key, words)
+        return token if corrected == key else corrected
+    text = re.sub(r"\b[a-zA-Z]+\b", repair, text)
+    text = re.sub(r"\s+%", "%", text)
+    text = re.sub(r"(?i)(\d)\s*gsm\b", r"\1 GSM", text)
+    text = re.sub(r"(?<=%)(?=[a-zA-Z])", " ", text)
+    text = re.sub(r"\s*,+(?!\d)\s*", ", ", text)
+    text = re.sub(r"(?i)\b(and|with)(?:\s+\1)+\b", r"\1", text)
+    if words:
+        text = re.sub(r"\b(" + "|".join(words) + r")(?:\s+\1)+\b", r"\1", text, flags=re.I)
+    return text.strip()
+
+
+def _spec_rows(lines, aliases):
+    """Recover compact labels, pasted lists and inconsistent delimiters."""
+    compact = {k.replace(" ", ""): k for k in aliases}
+    compact.update({"materail":"material", "matrial":"material", "metarial":"material",
+                    "materal":"material", "materiel":"material", "matirial":"material",
+                    "innner":"inner", "iner":"inner", "clouser":"closure", "closer":"closure",
+                    "coller":"collar", "colar":"collar", "collar":"collar", "colour":"colour",
+                    "colr":"color", "clr":"color", "colore":"color", "colourr":"colour",
+                    "pockests":"pockets", "pokets":"pockets", "pockt":"pocket",
+                    "sleevs":"sleeves", "sleves":"sleeves", "cufs":"cuffs", "cuf":"cuff",
+                    "frnt":"front", "font":"front", "linning":"lining", "fabirc":"fabric"})
+    canonical = {k.replace(" ", "") for k in aliases}
+    labels = "|".join(re.escape(k) for k in sorted(set(aliases) | set(compact), key=len, reverse=True))
+    # Consume the complete label so "Inner Lining" never becomes two fields.
+    markers = re.compile(r"(?i)(?<!\w)(?:" + labels + r")\s*[:=]")
+    prefix = re.compile(r"(?i)^(" + labels + r")\s+(.+)$")
+    def separate(line):
+        for chunk in re.split(r"\s*[;•▪|]+\s*(?=[a-zA-Z ]{2,32}\s*[:=])", line):
+            start = 0
+            for hit in markers.finditer(chunk):
+                if hit.start() and re.search(r"[:=]", chunk[start:hit.start()]):
+                    yield chunk[start:hit.start()].rstrip(" ,")
+                    start = hit.start()
+            yield chunk[start:]
+    waiting = False
+    for line in lines:
+        line = re.sub(r"^(?:\(?\d{1,2}[.)]\s*|[✓✔•▪*]+\s*)", "", line)
+        line = re.sub(r"(?i)^product specifications?\s*[:\-]?\s*", "", line)
+        if re.fullmatch(r"(?i)(?:trousers?|pants?|joggers?|bottoms?) specifications?\s*:?", line):
+            yield line
+            continue
+        for part in separate(line):
+            part = part.strip(" *;|")
+            if not part:
+                continue
+            match = re.match(r"^([a-zA-Z ._/()-]{1,38}?)\s*[:=|]+\s*[:=\-]*\s*(.*)$",part)
+            if not match:
+                match = re.match(r"^([a-zA-Z ._/]{1,38}?)\s*-+\s*(.*)$",part)
+            previous = waiting
+            waiting = False
+            if match:
+                raw, val = match.groups()
+                key = re.sub("[^a-z]", "", raw.lower())
+                if key not in compact:
+                    key = _near_spec_word(key, canonical)
+                if key in compact:
+                    waiting = not val.strip()
+                    yield compact[key] + ": " + val
+                    continue
+            if part.lower() in aliases and not previous:
+                waiting = True
+            if not previous and ":" not in part and "=" not in part and part.lower() not in aliases:
+                pair = prefix.match(part)
+                if pair and pair[2].strip():
+                    yield pair[1] + ": " + pair[2].strip()
+                    continue
+            yield part
+
+
+def _display_spec(label, raw):
+    """Standardize only specification values, keeping numbers and garment details."""
+    raw = _clean_product_text(raw).replace("＆", "&")
+    raw = re.sub(r"\s*(?:&|＆|\band\b)\s*", " and ", raw, flags=re.I)
+    raw = _repair_spec_value(label, raw)
+    raw = re.sub(r"(?i)\b(gore)[ -]tex\b", "GORE-TEX", raw)
+    raw = re.sub(r"(?i)\b([23-9])xl\b", lambda m: m[0].upper(), raw)
+    raw = re.sub(r"\s*\|\s*", " | ", raw)
+    value = re.sub(r"\s+([,.;])", r"\1", raw).strip(" :;.,")
+    if label in ("Front", "Collar", "Cuffs", "Pockets", "Sleeves"):
+        value = re.sub(r"(?<=[A-Za-z])\s*-\s*(?=[A-Za-z])", " ", value)
+    value = re.sub(r"\b(collar|closure|cuffs?|pockets?|lining|sleeves?)(?:\s+\1)+\b",
+                   r"\1", value, flags=re.I)
+    if label in ("Cuffs", "Collar", "Sleeves"):
+        value = re.sub(r"\brib(?:bed)?\s*knit(?:ted)?(?: style)?\b", "Rib Knit", value, flags=re.I)
+        value = re.sub(r"\bopen him\b", "Open Hem", value, flags=re.I)
+        value = re.sub(r"\b(lapel|rounded|open hem|elastic|stand up) style (?=collar|cuffs?)",
+                       r"\1 ", value, flags=re.I)
+    if label == "Inner" and re.fullmatch(r"(?:soft )?viscose fabric(?: lining)?", value, re.I):
+        value = "Viscose Lining"
+    if label == "Front":
+        value = re.sub(r"\bfont closure\b", "Front Closure", value, flags=re.I)
+        value = re.sub(r"\b(buttons?|buttoned|zipper|zip|toggle|snap|frog|pullover)"
+                       r"(?: style)?(?: front)? closure$", r"\1 Closure", value, flags=re.I)
+    value = _spec_value(label, value)
+    if label == "Collar":
+        if re.fullmatch(r"(?:[\w ]+ )?(?:lapels?|stand|mandarin|shirt style|turn down|spread|band|shawl|erect|biker style|snap tab|pointed|high neck|mock neck|rib knit)",value,re.I):
+            value = re.sub(r"lapels$", "Lapel", value, flags=re.I) + " Collar"
+    elif label == "Front":
+        if re.fullmatch(r"(?:(?:single|double|two|three|four|one|[1-9]|snap|press|full|front|hidden|asymmetric|asymmetrical|buttoned|zipper|zip|and|with|breasted|storm flap) )*(?:buttons?|buttoned|zipper|zip|snap|snaps|toggle|hook and loop|hook and eye)(?: style)?", value, re.I):
+            value = re.sub(r" style$", "", value, flags=re.I) + " Closure"
+    elif label == "Cuffs":
+        match = re.fullmatch(r"(one|two|three|four|five|six|\d+) buttons? (?:details?|detailing)",value,re.I)
+        if match:
+            value = match[1] + " Button Cuffs"
+        elif re.fullmatch(r"(?:(?:[\w ]+) )?(?:button|buttoned|open hem|zipper|zippered|ribbed|elasticated|faux fur|straight|adjustable|snap tab)",value,re.I) and not re.search(r"\bcuffs?\b",value,re.I):
+            value += " Cuffs"
+        value = re.sub(r"\bcuff$", "Cuffs", value, flags=re.I)
+    elif label == "Pockets":
+        value = re.sub(r"\b(two|three|four|five|six|[2-9])((?: (?:flap|side|entry|front|chest|waist|inside|inner|outside|outer|welt|zip|zippered|hand|patch))*) pocket\b",
+                       r"\1\2 Pockets", value, flags=re.I)
+        value = re.sub(r"\b(one|1) ((?:(?:chest|inside|inner|flap|welt|front|zippered) )*)pockets\b",
+                       r"\1 \2Pocket", value, flags=re.I)
+        value = " and ".join(_pocket_phrase(part) for part in value.split(" and "))
+    def word(match):
+        token = match.group()
+        key = token.lower()
+        if key in {"dwr","upf","pe","pbt","tpr","pet","pu","pvc","ykk","eva","uv","tpu","gsm","xxl","xl","xxs","xs","rpet","upf"}:
+            return token.upper()
+        if key == "and" or match.start() and key in {"as","or","with","of","in","on","for","at","to","a","an","the"}:
+            return key
+        if token in ("GORE", "TEX", "Gore", "Thinsulate", "Lycra", "Spandex"):
+            return token
+        return token[:1].upper() + token[1:].lower()
+    return re.sub(r"\b[^\W\d_]+(?:['’][^\W\d_]+)*\b", word, value)
+
+
 def _spec_lines(raw):
     if re.search(r"</?(?:strong|b|span|p|div|ul|ol|li|br|table|tr|td|th|dl|dt|dd|em)\b", raw,re.I):
         soup = BeautifulSoup(raw, "lxml")
@@ -259,13 +461,14 @@ def _spec_lines(raw):
             tag.insert_before("\n")
             tag.insert_after("\n")
         raw = soup.get_text(" ")
+    raw = re.sub(r"[\uff01-\uff5e]", lambda m: chr(ord(m[0]) - 0xfee0), raw)
     for line in raw.splitlines():
         line = _clean_product_text(line).lstrip("•*-·▪✓✔ ")
         if line:
             yield line
 
 
-def _normalize_specs_order(spec_text: str) -> str:
+def _normalize_specs_order(spec_text: str, *, title: str = "") -> str:
     order = [
         "Material",
         "Inner",
@@ -320,17 +523,46 @@ def _normalize_specs_order(spec_text: str) -> str:
                     "front style":"Front","closure type":"Front","front closure style":"Front",
                     "coller":"Collar","collar type":"Collar","pocktes":"Pockets",
                     "colur":"Color","colors":"Color","colours":"Color"})
+    aliases.update({"outer shell":"Material", "exterior":"Material", "outer":"Material",
+                    "external fabric":"Material", "fabric material":"Material",
+                    "inner layer":"Inner", "lining material":"Inner", "inside lining":"Inner",
+                    "front fastening":"Front", "fastening":"Front", "closure style":"Front",
+                    "front closure type":"Front", "front design":"Front",
+                    "neckline":"Collar", "collar design":"Collar", "sleeve length":"Sleeves",
+                    "sleeves length":"Sleeves", "sleeve cuffs":"Cuffs", "cuff type":"Cuffs",
+                    "pocket type":"Pockets", "pocket details":"Pockets", "colourway":"Color",
+                    "colorway":"Color", "colour combination":"Color", "color combination":"Color"})
     found = {}
     pending = None
-    for line in _spec_lines(spec_text or ""):
+    trousers = []
+    lower_section = False
+    lines = list(_spec_rows(_spec_lines(spec_text or ""), aliases))
+    # Some list-only scrapers omit the trouser heading. Avoid inferring a
+    # separate garment from a repeated material alone.
+    if re.search(r"\btrack[\s-]*suits?\b", title, re.I):
+        starts = [i for i, line in enumerate(lines) if re.match(r"^material\s*:", line, re.I)]
+        if len(starts) == 2:
+            split = starts[1]
+            if (any(re.match(r"^(?:collar|front|closure)\s*:", x, re.I) for x in lines[:split])
+                    and any(re.match(r"^(?:length|waist)\s*:", x, re.I) for x in lines[split:])
+                    and not any(re.search(r"specifications?", x, re.I) for x in lines)):
+                lines.insert(split, "Trouser Specifications:")
+    for line in lines:
+        if re.fullmatch(r"(?:trousers?|pants?|joggers?|bottoms?) specifications?\s*:?", line, re.I):
+            lower_section = True
+            pending = None
+            continue
+        if lower_section:
+            trousers.append(line)
+            continue
         match = re.match(r"^([^:\-]{1,36}?)\s*[:\-]+\s*(.*)$",line)
-        if match and match[1].strip().lower() in aliases:
+        if pending and ":" not in line:
+            key, value = pending, line
+        elif match and match[1].strip().lower() in aliases:
             key, value = match[1].strip().lower(), match[2].strip()
         elif line.lower() in aliases:
             pending = line.lower()
             continue
-        elif pending and ":" not in line:
-            key, value = pending,line
         else:
             pending = None
             continue
@@ -339,7 +571,12 @@ def _normalize_specs_order(spec_text: str) -> str:
             pending = key
             continue
         label = aliases[key]
-        value = _spec_value(label,value)
+        if label == "Sleeves":
+            parts = re.fullmatch(r"(.+?\bsleeves?)\s*(?:&|and|with)\s*(.+?\bcuffs?)", value, re.I)
+            if parts:
+                value = parts[1]
+                found.setdefault("Cuffs", _display_spec("Cuffs", parts[2]))
+        value = _display_spec(label,value)
         if value and (label not in found or key in ("front","front closure")):
             found[label] = value
 
@@ -355,6 +592,17 @@ def _normalize_specs_order(spec_text: str) -> str:
         if value:
             final_lines.append(f"{label}: {value}")
 
+    if trousers:
+        lower = []
+        for line in trousers:
+            key, sep, raw = line.partition(":")
+            label = aliases.get(key.strip().lower(), key.strip().title())
+            if sep and raw.strip() and label in order + ["Length", "Waist", "Hem", "Fit"]:
+                entry = f"{label}: {_display_spec(label, raw)}"
+                if entry not in lower:
+                    lower.append(entry)
+        if lower:
+            final_lines.extend(["Trouser Specifications:", *lower])
     return "\n".join(final_lines)
 
 
@@ -711,7 +959,7 @@ def prepare_product(
 
     title = _clean_product_text(title)
     spec_text = _normalize_specs_order(
-        raw_spec_text
+        raw_spec_text, title=title
     )
 
     # Source price is ignored. Final price comes from Material.
