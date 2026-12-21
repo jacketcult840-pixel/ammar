@@ -298,7 +298,7 @@ def _color_photos(prepared, colors, log):
     return unique_photos(photos, colors.values())
 
 
-def _attributes_for_gender(gender, store, log=None, colors=None, warn=print):
+def _attributes_for_gender(gender, store, log=None, colors=None, warn=print, selected=None):
     labels = {"Men": ["Men Size"], "Women": ["Women Size"]}.get(gender, ["Size", "Gender"])
     if colors:
         labels.append("Color")
@@ -329,6 +329,8 @@ def _attributes_for_gender(gender, store, log=None, colors=None, warn=print):
                 raise RuntimeError(f"No terms for global {attr['name']}. Check Products > Attributes > Configure terms.")
             if log:
                 log(f"Global {attr['name']} (ID {attr['id']}): {len(options)} options")
+            if selected is not None:
+                selected.append(label)
             attributes.append({"id": attr["id"], "position": position, "visible": True,
                                "variation": True, "options": options})
     return attributes
@@ -357,6 +359,111 @@ def _create_variation(product_id, attributes, price, site_config, color=None, ph
             raise RuntimeError(f"Store did not confirm the selected color {color}.")
 
 
+# Product title -> existing store category. Exact category names or slugs only.
+_TYPES = {
+    "jacket": ("jacket", "jackets"),
+    "hoodie": ("hoodie", "hoodies", "hoody"),
+    "shirt": ("shirt", "shirts"),
+    "tracksuit": ("tracksuit", "tracksuits", "track suit", "track suits"),
+    "coat": ("coat", "coats", "peacoat", "peacoats", "overcoat", "overcoats", "trench coat", "trench coats"),
+    "vest": ("vest", "vests", "waistcoat", "waistcoats"),
+    "blazer": ("blazer","blazers"),
+    "sweatshirt": ("sweatshirt","sweatshirts","sweat shirt","sweat shirts"),
+    "sweater": ("sweater","sweaters"),
+    "t shirt": ("t shirt","t shirts","tshirt","tshirts"),
+    "suit": ("suit","suits"),
+    "jersey": ("jersey","jerseys"),
+    "pant": ("pant","pants","trousers"),
+}
+_GROUPS = {"Men": ("men","mens","man","male","gents"),
+           "Women": ("women","womens","woman","female","ladies")}
+_CATALOG = local()
+
+
+def _words(text):
+    return re.sub("[^a-z0-9]+", " ", unescape(text or "").lower().replace("’","").replace("'","")).strip()
+
+
+def _kind(title):
+    words = _words(title)
+    aliases = {v:k for k,values in _TYPES.items() for v in values}
+    pattern = r"\b(?:" + "|".join(sorted(aliases, key=len, reverse=True)) + r")\b"
+    matches = re.findall(pattern,words)
+    if not matches:
+        return None
+    return aliases[matches[-1]]
+
+
+def _store_categories(store):
+    # Reuse results within a bulk run. No sharing across sites or API users.
+    url = _product_api(store) + "/categories"
+    key = (url,store["CK"])
+    cache = getattr(_CATALOG,"data",{})
+    now = monotonic()
+    if key in cache and now < cache[key][0]:
+        return cache[key][1]
+    rows = {}
+    with make_session() as session:
+        for page in range(1,101):
+            res = session.get(url, params={"page":page,"per_page":100,"hide_empty":"false",
+                                           "_fields":"id,name,slug,parent"},
+                              auth=_wc_auth(store),timeout=TIMEOUT,allow_redirects=False)
+            if res.status_code != 200:
+                raise RuntimeError(f"HTTP {res.status_code}")
+            items = res.json()
+            if not isinstance(items,list):
+                raise ValueError("Invalid category list")
+            for item in items:
+                cid = int(item["id"])
+                if cid <= 0 or cid in rows:
+                    raise ValueError("Invalid or repeated category ID")
+                rows[cid] = item
+            pages = res.headers.get("X-WP-TotalPages")
+            if (pages and page >= int(pages)) or (not pages and len(items)<100):
+                break
+        else:
+            raise ValueError("Incomplete category list")
+    cache = {k:v for k,v in cache.items() if now < v[0]}
+    cache[key] = (now+180, rows)
+    _CATALOG.data = cache
+    return rows
+
+
+def _category_ids(title, labels, store, warn):
+    kind = _kind(title)
+    if not kind:
+        warn("Category skipped: product type unclear.")
+        return []
+    groups = [g for g in _GROUPS if g + " Size" in labels]
+    if "Size" in labels and "Gender" in labels:
+        groups = ["Men","Women"]
+    if not groups:
+        warn("Category skipped: size/gender unclear.")
+        return []
+    rows = _store_categories(store)
+    def names(row):
+        return {_words(row.get("name")), _words(row.get("slug"))}
+    found = []
+    for group in groups:
+        gender = set(_GROUPS[group])
+        types = set(_TYPES[kind])
+        direct = {g+" "+t for g in gender for t in types}
+        matches = set()
+        for cid,row in rows.items():
+            own = names(row)
+            parents = names(rows.get(int(row.get("parent") or 0),{}))
+            if (own & direct or (own & types and parents & gender)
+                    or (own & gender and parents & types)):
+                matches.add(cid)
+        if len(matches)==1:
+            cid = matches.pop()
+            if cid not in found:
+                found.append(cid)
+        else:
+            warn(f"Category skipped: {group} {kind} ({len(matches)} matches).")
+    return [{"id":cid} for cid in found]
+
+
 def upload_product(prepared, site_config: dict, log=None) -> str:
     validate_store(site_config)
 
@@ -376,7 +483,8 @@ def upload_product(prepared, site_config: dict, log=None) -> str:
     except Exception as exc:
         colors = {}
         warn(f"Source colors could not be read ({type(exc).__name__}). Using standard size/gender only.")
-    attributes = _attributes_for_gender(prepared.gender, site_config, log, colors, warn)
+    selected = []
+    attributes = _attributes_for_gender(prepared.gender, site_config, log, colors, warn, selected)
     for label, img in list(colors.items()):
         try:
             url = urljoin(prepared.source_url, img) if img else ""
@@ -429,6 +537,16 @@ def upload_product(prepared, site_config: dict, log=None) -> str:
             {"key": "_yoast_wpseo_metadesc", "value": prepared.meta_description},
         ],
     }
+
+    try:
+        categories = _category_ids(prepared.title, selected, site_config, warn)
+        if categories:
+            payload["categories"] = categories
+            if log:
+                log("Category IDs: " + ", ".join(str(c["id"]) for c in categories))
+    except Exception as exc:
+        reason = str(exc) if re.fullmatch(r"HTTP [0-9]{3}",str(exc)) else type(exc).__name__
+        warn(f"Category lookup skipped ({reason}).")
 
     session = make_session()
     response = session.post(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import html
+import unicodedata
 import re
 from urllib.parse import urlparse, unquote
 
@@ -183,36 +185,87 @@ def _extract_spec_text(data: dict) -> str:
     )
 
 
+# Repair individual broken UTF-8 sequences without re-encoding valid names.
+def _clean_product_text(value):
+    text = html.unescape(html.unescape(str(value or "")))
+    def repair(match):
+        chunk = match.group()
+        for encoding in ("cp1252", "latin1"):
+            try:
+                return chunk.encode(encoding).decode("utf8")
+            except UnicodeError:
+                continue
+        return chunk
+    for _ in range(2):
+        text = re.sub(r"(?:[ÂÃ][^\x00-\x7f]|[âï][^\x00-\x7f]{2}|ð[^\x00-\x7f]{3})", repair, text)
+    text = re.sub(r"Â(?=\s|$)|[\ufeff\u200b\u00ad\ufffd]", "", text)
+    text = unicodedata.normalize("NFC", text).translate(str.maketrans("‐‑‒–—−：", "------:"))
+    text = re.sub(r"\s+", " ", text).strip()
+    for pattern, replacement in (
+        (r"denin|denen|dennim|denimn", "Denim"),
+        (r"poliest|polyster|poliester|polyestar|poliyester|polyestr", "Polyester"),
+        (r"viscos|viscouse|viscoze|vicos[e]?", "Viscose"),
+        (r"linning|lininig|lineing|linnig", "Lining"),
+        (r"lether|leathar|leatherr", "Leather"),
+        (r"fleese|flecce", "Fleece"),
+        (r"jaket|jackte|jackett", "Jacket"),
+        (r"hoodiee|hoddie", "Hoodie"),
+    ):
+        text = re.sub(r"\b(?:" + pattern + r")\b", replacement, text, flags=re.I)
+    return text
+
+
+def _spec_value(label, value):
+    value = re.sub(r"\s+([,.;])", r"\1", value).strip(" :;.")
+    if label == "Inner":
+        if re.fullmatch(r"(?:soft )?(?:viscose|fur|faux fur|polyester|satin|cotton|sherpa|fleece)(?: (?:inner )?lining)?",value,re.I):
+            return re.sub(r"^(?:soft )?| (?:inner )?lining$", "", value, flags=re.I).title() + " Lining"
+    if label == "Front":
+        if re.fullmatch(r"pull[ -]?over(?: style)?(?: closure)?",value,re.I):
+            return "Pullover Closure"
+        if re.fullmatch(r"frog(?: style)?(?: closure)?",value,re.I):
+            return "Frog Closure"
+    if label == "Collar":
+        if re.fullmatch(r"hood(?:ed)?(?: style)?(?: collar)?",value,re.I):
+            return "Hooded Collar"
+        if re.fullmatch(r"stand[ -]*up(?:[ -]+style)?(?:[ -]+collar)?",value,re.I):
+            return "Stand Up Collar"
+    if label == "Cuffs":
+        if re.fullmatch(r"rib(?:bed)?[ -]*knit(?:ted)?(?: style)?(?: cuffs?)?",value,re.I):
+            return "Rib Knit Cuffs"
+        if re.fullmatch(r"elastic(?:ated)?(?: cuffs?)?",value,re.I):
+            return "Elastic Cuffs"
+    if label == "Pockets":
+        value = re.sub(r"\b(?:two|2)\s+(?:side(?: front)?|front side)\s+pockets?\b",
+                       "Two Side Pockets",value,flags=re.I)
+        value = re.sub(r"\b(two|three|four|[2-9])((?: (?:side|front|inside|outside|inner|outer|chest|waist|zippered))*) pocket\b",
+                       r"\1\2 Pockets",value,flags=re.I)
+        value = re.sub(r"\b(one|1) ((?:inside |inner |chest )?)pockets\b",r"\1 \2Pocket",value,flags=re.I)
+    return value
+
+
+def _spec_lines(raw):
+    if re.search(r"</?(?:strong|b|span|p|div|ul|ol|li|br|table|tr|td|th|dl|dt|dd|em)\b", raw,re.I):
+        soup = BeautifulSoup(raw, "lxml")
+        for tag in soup.select("script, style"):
+            tag.decompose()
+        for tag in soup.select("br"):
+            tag.replace_with("\n")
+        for row in soup.select("tr"):
+            cells = [cell.get_text(" ",strip=True) for cell in row.select("th,td")]
+            if len(cells) >= 2:
+                row.replace_with("\n" + cells[0].rstrip(":") + ": " + " ".join(cells[1:]) + "\n")
+        for tag in soup.select("li,p,div,dd,dt"):
+            tag.insert_before("\n")
+            tag.insert_after("\n")
+        raw = soup.get_text(" ")
+    for line in raw.splitlines():
+        line = _clean_product_text(line).lstrip("•*-·▪✓✔ ")
+        if line:
+            yield line
+
+
 def _normalize_specs_order(spec_text: str) -> str:
-    """
-    Final specification rules:
-
-    1. Specifications always appear in this order:
-       Material
-       Inner
-       Front
-       Collar
-       Pockets
-       Sleeves
-       Cuffs
-       Color
-
-    2. Inner is ALWAYS forced to:
-       Inner: Polyester Lining
-
-    3. Source Inner value is ignored/replaced.
-
-    4. Common source label variations are normalized:
-       Closure      -> Front
-       Pocket       -> Pockets
-       Cuff         -> Cuffs
-       Cuffs Style  -> Cuffs
-       Colour       -> Color
-
-    5. Unwanted fields such as Gender are not added
-       to the final product specifications.
-    """
-
     order = [
         "Material",
         "Inner",
@@ -261,70 +314,37 @@ def _normalize_specs_order(spec_text: str) -> str:
         "colour": "Color",
     }
 
+    aliases.update({"outer material":"Material","external material":"Material",
+                    "fabric":"Material","external":"Material","shell material":"Material",
+                    "inner material":"Inner","inner linning":"Inner","inner fabric":"Inner",
+                    "front style":"Front","closure type":"Front","front closure style":"Front",
+                    "coller":"Collar","collar type":"Collar","pocktes":"Pockets",
+                    "colur":"Color","colors":"Color","colours":"Color"})
     found = {}
-
-    # Convert HTML-ish input to plain line based text if needed.
-    raw_text = spec_text or ""
-
-    if "<" in raw_text and ">" in raw_text:
-        try:
-            soup = BeautifulSoup(raw_text, "lxml")
-            raw_text = soup.get_text("\n", strip=True)
-        except Exception:
-            pass
-
-    for raw_line in raw_text.splitlines():
-        line = re.sub(r"\s+", " ", raw_line).strip()
-
-        if not line:
+    pending = None
+    for line in _spec_lines(spec_text or ""):
+        match = re.match(r"^([^:\-]{1,36}?)\s*[:\-]+\s*(.*)$",line)
+        if match and match[1].strip().lower() in aliases:
+            key, value = match[1].strip().lower(), match[2].strip()
+        elif line.lower() in aliases:
+            pending = line.lower()
             continue
-
-        # Supports:
-        # Material: Genuine Leather
-        # Material - Genuine Leather
-        match = re.match(r"^\s*([^:\-]+?)\s*[:\-]\s*(.+?)\s*$", line)
-
-        if not match:
+        elif pending and ":" not in line:
+            key, value = pending,line
+        else:
+            pending = None
             continue
-
-        source_key = match.group(1).strip().lower()
-        value = match.group(2).strip()
-
+        pending = None
         if not value:
+            pending = key
             continue
+        label = aliases[key]
+        value = _spec_value(label,value)
+        if value and (label not in found or key in ("front","front closure")):
+            found[label] = value
 
-        normalized_key = aliases.get(source_key)
-
-        # Ignore fields outside our required specification set,
-        # e.g. Gender, Style, SKU, etc.
-        if not normalized_key:
-            continue
-
-        # Inner from source must NEVER override our forced value.
-        if normalized_key == "Inner":
-            continue
-
-        # Prefer an actual Front value over a later Closure value.
-        if normalized_key == "Front":
-            if "Front" not in found:
-                found["Front"] = value
-            elif source_key in ("front", "front closure"):
-                found["Front"] = value
-            continue
-
-        # Keep first useful value for each normalized field.
-        if normalized_key not in found:
-            found[normalized_key] = value
-
-    # Inner rule:
-    # If Material contains Fleece or Denim anywhere, skip Inner completely.
-    # Otherwise force Inner: Polyester Lining.
-
-    material_value = (found.get("Material") or "").lower()
-
-    if "fleece" in material_value or "denim" in material_value:
-        found.pop("Inner", None)
-    else:
+    material = found.get("Material","").lower()
+    if "Inner" not in found and "fleece" not in material and "denim" not in material:
         found["Inner"] = "Polyester Lining"
 
     final_lines = []
@@ -355,7 +375,7 @@ def _build_short_description(spec_text: str) -> str:
 
     return (
         "<strong>Product Specifications:</strong><br><br>"
-        + spec_text.replace("\n", "<br>")
+        + html.escape(spec_text, quote=False).replace("\n", "<br>")
     )
 
 
@@ -532,7 +552,7 @@ def _format_ai_description(
 
     # No AI description: use cleaned scraped source description.
     if not ai_desc:
-        return fallback or f"<h2>{title}</h2>"
+        return fallback or f"<h2>{html.escape(title, quote=False)}</h2>"
 
     paragraphs = [
         p.strip()
@@ -548,7 +568,7 @@ def _format_ai_description(
         for p in paragraphs
     )
 
-    return f"<h2>{title}</h2>{body}"
+    return f"<h2>{html.escape(title, quote=False)}</h2>{body}"
 
 
 def _scrape_wordpress_source(
@@ -689,9 +709,7 @@ def prepare_product(
         data
     )
 
-    # IMPORTANT:
-    # This fixes order AND forces:
-    # Inner: Polyester Lining
+    title = _clean_product_text(title)
     spec_text = _normalize_specs_order(
         raw_spec_text
     )
