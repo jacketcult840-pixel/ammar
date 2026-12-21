@@ -1,0 +1,825 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from urllib.parse import urlparse, unquote
+
+from bs4 import BeautifulSoup
+
+import config
+from http_client import make_session, TIMEOUT
+from image_pipeline import PreparedImage, prepare_images
+from openai_writer import generate_content
+from scraper import scrape_product
+from scraper_wordpress import scrape_wordpress_product, clean_image_url
+from scraper_shopify import scrape_shopify_product
+from scraper_selenium import scrape_product_images, scrape_product_full, looks_like_product_image
+from scraper_selenium_shoplectic import scrape_shoplectic_images
+from scraper_danezon_images import scrape_danezon_images
+from scraper_wilsonjackets import scrape_wilsonjackets_product
+from scraper_vanson import scrape_vanson_product
+
+
+# ==========================================================
+# FINAL MATERIAL-BASED PRODUCT PRICING
+# ==========================================================
+# Source website price is intentionally IGNORED.
+# More-specific materials MUST stay above generic ones.
+
+MATERIAL_PRICE_RULES = [
+    (("shearling",), "159"),
+    
+    (("faux and genuine leather", "faux & genuine leather", "faux/genuine leather"), "159"),
+    (("lambskin leather",), "159"),
+    (("real lambskin leather",), "159"),
+    (("100% lambskin leather",), "159"),
+    (("100% real lambskin leather",), "159"),
+    (("suede leather",), "159"),
+    (("faux leather",), "159"),
+    (("leather",), "159"),
+
+    (("cotton polyester", "cotton & polyester", "cotton/polyester", "cotton-polyester"), "99"),
+
+    (("wool",), "109"),
+    (("Wool+synthetic Leather Sleeves",), "109"),
+    (("cotton",), "99"),
+    (("fleece",), "89"),
+    (("parachute",), "99"),
+    (("suiting",), "109"),
+    (("denim",), "99"),
+    (("satin",), "99"),
+    (("polyester",), "99"),
+    (("velvet",), "109"),
+    (("corduroy",), "109"),
+    (("sequin",), "129"),
+    (("fur",), "169"),
+    (("suede",), "129"),
+    (("puffer",), "99"),
+]
+
+DEFAULT_MATERIAL_PRICE = None
+
+
+def _material_from_specs(spec_text: str) -> str:
+    for raw_line in (spec_text or "").splitlines():
+        line = raw_line.strip()
+        if not line or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        if key.strip().lower() == "material":
+            return value.strip()
+    return ""
+
+
+def _price_from_material(spec_text: str) -> tuple[str, str]:
+    material = _material_from_specs(spec_text)
+
+    # Material detect na ho to bhi product upload ho:
+    # default price = 99
+    if not material:
+        return "99", "Unknown"
+
+    material_lower = re.sub(r"\s+", " ", material).strip().lower()
+
+    for keywords, configured_price in MATERIAL_PRICE_RULES:
+        if any(keyword.lower() in material_lower for keyword in keywords):
+            return str(configured_price).strip(), material
+
+    # Material mila lekin uska rule nahi mila to bhi 99
+    if DEFAULT_MATERIAL_PRICE is not None and str(DEFAULT_MATERIAL_PRICE).strip():
+        return str(DEFAULT_MATERIAL_PRICE).strip(), material
+
+    return "99", material
+
+
+_URL_ACRONYMS = {
+    "fc": "FC", "nfl": "NFL", "nba": "NBA", "wwe": "WWE", "ufc": "UFC",
+    "mlb": "MLB", "nhl": "NHL", "f1": "F1", "tv": "TV", "usa": "USA",
+    "uk": "UK", "nyc": "NYC", "dc": "DC",
+}
+
+
+def _title_from_url(url: str) -> str:
+    """Last-resort title fallback. This prevents title scraping from blocking uploads."""
+    try:
+        path = urlparse(url).path.rstrip("/")
+        slug = unquote(path.split("/")[-1] if path else "").strip()
+    except Exception:
+        slug = ""
+
+    slug = re.sub(r"[-_]+", " ", slug)
+    slug = re.sub(r"\\s+", " ", slug).strip()
+    if not slug:
+        return "Product"
+
+    words = []
+    for word in slug.split():
+        low = word.lower()
+        if low in _URL_ACRONYMS:
+            words.append(_URL_ACRONYMS[low])
+        elif re.fullmatch(r"\\d+", word):
+            words.append(word)
+        else:
+            words.append(word[:1].upper() + word[1:])
+    return " ".join(words)
+
+
+@dataclass(slots=True)
+class PreparedProduct:
+    source_url: str
+    source_type: str
+    title: str
+    price: str
+    description: str
+    short_description: str
+    spec_text: str
+    meta_description: str
+    gender: str
+    image_urls: list[str]
+    prepared_images: list[PreparedImage]
+
+
+def _emit(log, message: str):
+    if log:
+        log(message)
+
+
+def _merge(primary: dict, fallback: dict) -> dict:
+    result = dict(primary or {})
+
+    for key in ("title", "price", "desc", "short_desc", "spec_text", "gender_hint", "canonical_url"):
+        current = result.get(key)
+
+        if (not current or current == "0") and fallback.get(key):
+            result[key] = fallback[key]
+
+    if not result.get("images") and fallback.get("images"):
+        result["images"] = fallback["images"]
+
+    return result
+
+
+def _extract_spec_text(data: dict) -> str:
+    """
+    Extract plain specification text from scraper data.
+    """
+
+    spec_text = (data.get("spec_text") or "").strip()
+
+    if spec_text:
+        return spec_text
+
+    short = data.get("short_desc") or ""
+
+    return (
+        short
+        .replace("<strong>Product Specifications:</strong><br><br>", "")
+        .replace("<strong>Product Specifications:</strong><br/>", "")
+        .replace("<strong>Product Specifications:</strong>", "")
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .strip()
+    )
+
+
+def _normalize_specs_order(spec_text: str) -> str:
+    """
+    Final specification rules:
+
+    1. Specifications always appear in this order:
+       Material
+       Inner
+       Front
+       Collar
+       Pockets
+       Sleeves
+       Cuffs
+       Color
+
+    2. Inner is ALWAYS forced to:
+       Inner: Polyester Lining
+
+    3. Source Inner value is ignored/replaced.
+
+    4. Common source label variations are normalized:
+       Closure      -> Front
+       Pocket       -> Pockets
+       Cuff         -> Cuffs
+       Cuffs Style  -> Cuffs
+       Colour       -> Color
+
+    5. Unwanted fields such as Gender are not added
+       to the final product specifications.
+    """
+
+    order = [
+        "Material",
+        "Inner",
+        "Front",
+        "Collar",
+        "Pockets",
+        "Sleeves",
+        "Cuffs",
+        "Color",
+    ]
+
+    aliases = {
+        "material": "Material",
+
+        "inner": "Inner",
+        "inner lining": "Inner",
+        "lining": "Inner",
+        "internal": "Inner",
+        "internal lining": "Inner",
+        "interior": "Inner",
+        "interior lining": "Inner",
+
+        "front": "Front",
+        "front closure": "Front",
+        "closure": "Front",
+
+        "collar": "Collar",
+        "collar style": "Collar",
+
+        "pocket": "Pockets",
+        "pockets": "Pockets",
+        "pocket style": "Pockets",
+        "pockets style": "Pockets",
+
+        "sleeve": "Sleeves",
+        "sleeves": "Sleeves",
+        "sleeve style": "Sleeves",
+        "sleeves style": "Sleeves",
+
+        "cuff": "Cuffs",
+        "cuffs": "Cuffs",
+        "cuff style": "Cuffs",
+        "cuffs style": "Cuffs",
+
+        "color": "Color",
+        "colour": "Color",
+    }
+
+    found = {}
+
+    # Convert HTML-ish input to plain line based text if needed.
+    raw_text = spec_text or ""
+
+    if "<" in raw_text and ">" in raw_text:
+        try:
+            soup = BeautifulSoup(raw_text, "lxml")
+            raw_text = soup.get_text("\n", strip=True)
+        except Exception:
+            pass
+
+    for raw_line in raw_text.splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip()
+
+        if not line:
+            continue
+
+        # Supports:
+        # Material: Genuine Leather
+        # Material - Genuine Leather
+        match = re.match(r"^\s*([^:\-]+?)\s*[:\-]\s*(.+?)\s*$", line)
+
+        if not match:
+            continue
+
+        source_key = match.group(1).strip().lower()
+        value = match.group(2).strip()
+
+        if not value:
+            continue
+
+        normalized_key = aliases.get(source_key)
+
+        # Ignore fields outside our required specification set,
+        # e.g. Gender, Style, SKU, etc.
+        if not normalized_key:
+            continue
+
+        # Inner from source must NEVER override our forced value.
+        if normalized_key == "Inner":
+            continue
+
+        # Prefer an actual Front value over a later Closure value.
+        if normalized_key == "Front":
+            if "Front" not in found:
+                found["Front"] = value
+            elif source_key in ("front", "front closure"):
+                found["Front"] = value
+            continue
+
+        # Keep first useful value for each normalized field.
+        if normalized_key not in found:
+            found[normalized_key] = value
+
+    # Inner rule:
+    # If Material contains Fleece or Denim anywhere, skip Inner completely.
+    # Otherwise force Inner: Polyester Lining.
+
+    material_value = (found.get("Material") or "").lower()
+
+    if "fleece" in material_value or "denim" in material_value:
+        found.pop("Inner", None)
+    else:
+        found["Inner"] = "Polyester Lining"
+
+    final_lines = []
+
+    for label in order:
+        value = found.get(label)
+
+        if value:
+            final_lines.append(f"{label}: {value}")
+
+    return "\n".join(final_lines)
+
+
+def _force_polyester_lining(spec_text: str) -> str:
+    """
+    Compatibility wrapper.
+
+    Old pipeline code calls this function.
+    It now also fixes the complete specification order.
+    """
+
+    return _normalize_specs_order(spec_text)
+
+
+def _build_short_description(spec_text: str) -> str:
+    if not spec_text:
+        return ""
+
+    return (
+        "<strong>Product Specifications:</strong><br><br>"
+        + spec_text.replace("\n", "<br>")
+    )
+
+
+def _simple_image_fallback(url: str) -> list[str]:
+    try:
+        session = make_session()
+
+        response = session.get(
+            url,
+            timeout=TIMEOUT
+        )
+
+        response.raise_for_status()
+
+        soup = BeautifulSoup(
+            response.text,
+            "lxml"
+        )
+
+        from gallery_images import gallery
+        return gallery(soup, url)
+
+    except Exception:
+        return []
+
+
+def _infer_gender_from_text(title: str, specs: str = "") -> str | None:
+    """Use only strong ecommerce gender wording.
+
+    Bare words such as "man" / "woman" are intentionally NOT used, because
+    titles like "Ice Cream Man" or "Wonder Woman" are character names, not
+    reliable product-gender signals.
+    """
+    text = f"{title} {specs}".lower()
+
+    women_patterns = [
+        r"\bwomen['’]s\b", r"\bwomens\b", r"\bladies\b",
+        r"\bfemale\b", r"\bfor women\b", r"\bfor ladies\b",
+    ]
+    men_patterns = [
+        r"\bmen['’]s\b", r"\bmens\b", r"\bmale\b",
+        r"\bfor men\b", r"\bgentlemen['’]s\b",
+    ]
+
+    if any(re.search(pattern, text, re.I) for pattern in women_patterns):
+        return "Women"
+    if any(re.search(pattern, text, re.I) for pattern in men_patterns):
+        return "Men"
+    return None
+
+
+def _detect_gender_from_html(url: str) -> str:
+    """Fallback to the actual WooCommerce variation form parser."""
+    try:
+        hint = (scrape_wordpress_product(url) or {}).get("gender_hint")
+        return hint if hint in ("Men", "Women", "Unisex") else "Unisex"
+    except Exception:
+        return "Unisex"
+
+
+def _clean_description_content(value: str) -> str:
+    """
+    Remove ONLY an unwanted leading description label from scraped content.
+
+    Examples removed:
+        Description
+        Description:
+        Description -
+        Product Description
+        Product Description:
+        **Description:**
+
+    The actual description text and existing HTML structure are preserved.
+    """
+    if not value:
+        return ""
+
+    value = str(value).strip()
+
+    # ----------------------------------------------------------
+    # HTML description
+    # ----------------------------------------------------------
+    if "<" in value and ">" in value:
+        try:
+            soup = BeautifulSoup(value, "lxml")
+
+            # First remove a standalone heading/label such as:
+            # <h2>Description</h2>
+            # <strong>Product Description:</strong>
+            for tag in list(
+                soup.find_all(
+                    ["h1", "h2", "h3", "h4", "h5", "h6", "strong", "b", "p", "div"]
+                )
+            ):
+                text = re.sub(
+                    r"\s+",
+                    " ",
+                    tag.get_text(" ", strip=True)
+                ).strip()
+
+                if re.fullmatch(
+                    r"(?:\*{0,2})?(?:product\s+)?description(?:\*{0,2})?\s*[:\-]?",
+                    text,
+                    flags=re.IGNORECASE,
+                ):
+                    tag.decompose()
+
+            # Then clean a label attached to the beginning of actual text:
+            # <h2>Description Dream To You...</h2>
+            # becomes:
+            # <h2>Dream To You...</h2>
+            for node in soup.find_all(string=True):
+                original = str(node)
+
+                if not original.strip():
+                    continue
+
+                cleaned = re.sub(
+                    r"^\s*(?:\*{0,2})?(?:product\s+)?description(?:\*{0,2})?\s*[:\-]?\s*",
+                    "",
+                    original,
+                    count=1,
+                    flags=re.IGNORECASE,
+                ).strip()
+
+                if cleaned != original.strip():
+                    if cleaned:
+                        node.replace_with(cleaned)
+                    else:
+                        node.extract()
+
+                # Only the beginning of the description should be modified.
+                break
+
+            if soup.body:
+                return "".join(
+                    str(item)
+                    for item in soup.body.contents
+                ).strip()
+
+            return "".join(
+                str(item)
+                for item in soup.contents
+            ).strip()
+
+        except Exception:
+            # If HTML parsing fails, continue with plain-text cleaning.
+            pass
+
+    # ----------------------------------------------------------
+    # Plain-text description
+    # ----------------------------------------------------------
+    value = re.sub(
+        r"^\s*(?:\*{0,2})?(?:product\s+)?description(?:\*{0,2})?\s*[:\-]?\s*",
+        "",
+        value,
+        count=1,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    return value
+
+
+def _format_ai_description(
+    title: str,
+    ai_desc: str,
+    fallback: str
+) -> str:
+
+    # Clean both paths.
+    # In your current non-AI use, `fallback` is the source description.
+    fallback = _clean_description_content(fallback)
+    ai_desc = _clean_description_content(ai_desc)
+
+    # No AI description: use cleaned scraped source description.
+    if not ai_desc:
+        return fallback or f"<h2>{title}</h2>"
+
+    paragraphs = [
+        p.strip()
+        for p in re.split(r"\n\s*\n", ai_desc)
+        if p.strip()
+    ]
+
+    if not paragraphs:
+        paragraphs = [ai_desc.strip()]
+
+    body = "".join(
+        f"<p>{p}</p>"
+        for p in paragraphs
+    )
+
+    return f"<h2>{title}</h2>{body}"
+
+
+def _scrape_wordpress_source(
+    product_url: str,
+    log=None
+) -> dict:
+
+    low = product_url.lower()
+
+    # ==========================================================
+    # WILSON JACKETS
+    # ==========================================================
+    if "wilsonjackets.com" in low:
+        _emit(log, "🧩 Wilson: one Selenium pass for product + images")
+        return scrape_wilsonjackets_product(product_url)
+
+    # ==========================================================
+    # VANSON JACKETS
+    # ==========================================================
+    if "vansonjackets.com" in low:
+        _emit(log, "🧩 Vanson: requests scraper")
+        return scrape_vanson_product(product_url)
+
+    # ==========================================================
+    # FAST WORDPRESS / WOOCOMMERCE SCRAPER
+    # ==========================================================
+    _emit(log, "📡 Fast WordPress/WooCommerce scraper...")
+    data = {}
+    try:
+        data = scrape_wordpress_product(product_url) or {}
+    except Exception as exc:
+        _emit(log, f"⚠️ WordPress scraper failed: {type(exc).__name__}: {exc}")
+
+    # ==========================================================
+    # GENERIC HTML FALLBACK
+    # ==========================================================
+    if (
+        not data.get("title")
+        or not data.get("spec_text")
+    ):
+        _emit(log, "🔄 Generic HTML fallback...")
+        try:
+            generic = scrape_product(product_url) or {}
+            data = _merge(data, generic)
+        except Exception as exc:
+            _emit(log, f"⚠️ Generic HTML fallback failed: {type(exc).__name__}: {exc}")
+
+    # ==========================================================
+    # FULL SELENIUM PRODUCT FALLBACK
+    # Important: recover title/price/specs/images, not images only.
+    # ==========================================================
+    if (
+        not data.get("title")
+        or not data.get("spec_text")
+        or not data.get("images")
+    ):
+        _emit(log, "🧭 Last resort: FULL Selenium product fallback...")
+        selenium_data, selenium_logs = scrape_product_full(product_url, debug=True)
+        data = _merge(data, selenium_data or {})
+        for message in selenium_logs[-7:]:
+            _emit(log, message)
+
+    # ==========================================================
+    # SOURCE-SPECIFIC IMAGE FALLBACKS
+    # ==========================================================
+    images = list(data.get("images") or [])
+
+    if not images and "shoplectic.com" in low:
+        _emit(log, "🧩 Shoplectic Selenium image fallback...")
+        images = scrape_shoplectic_images(product_url)
+
+    elif not images and "danezon.com" in low:
+        _emit(log, "🧩 Danezon Selenium image fallback...")
+        images = scrape_danezon_images(product_url)
+
+    if not images:
+        images = _simple_image_fallback(data.get("canonical_url") or product_url)
+        if images:
+            _emit(log, f"✅ Static HTML images: {len(images)}")
+
+    # Compatibility image-only Selenium fallback, only if all full-data paths
+    # still returned no images.
+    if not images:
+        images, image_logs = scrape_product_images(product_url, debug=True)
+        for message in image_logs[-4:]:
+            _emit(log, message)
+
+    data["images"] = images
+    return data
+
+
+def prepare_product(
+    product_url: str,
+    source_type: str,
+    log=None
+) -> PreparedProduct:
+
+    _emit(
+        log,
+        "🔍 Preparing source product ONCE..."
+    )
+
+    # ==========================================================
+    # SCRAPE SOURCE
+    # ==========================================================
+    if source_type.strip().lower() == "shopify":
+
+        _emit(
+            log,
+            "🛍️ Shopify JSON scraper..."
+        )
+
+        data = scrape_shopify_product(
+            product_url
+        )
+
+    else:
+
+        data = _scrape_wordpress_source(
+            product_url,
+            log=log
+        )
+
+    # ==========================================================
+    # TITLE
+    # IMPORTANT: title scraping is NEVER allowed to block upload.
+    # ==========================================================
+    title = (data.get("title") or "").strip()
+
+    if not title:
+        title = _title_from_url(data.get("canonical_url") or product_url)
+        _emit(log, f"🛟 Title fallback from URL: {title}")
+
+    # ==========================================================
+    # SPECIFICATIONS
+    # ==========================================================
+    raw_spec_text = _extract_spec_text(
+        data
+    )
+
+    # IMPORTANT:
+    # This fixes order AND forces:
+    # Inner: Polyester Lining
+    spec_text = _normalize_specs_order(
+        raw_spec_text
+    )
+
+    # Source price is ignored. Final price comes from Material.
+    price, detected_material = _price_from_material(spec_text)
+    _emit(log, f"💰 Fixed material price: {detected_material} → {price}")
+
+    short_description = _build_short_description(
+        spec_text
+    )
+
+    _emit(
+        log,
+        "📋 Specifications normalized"
+    )
+
+    # ==========================================================
+    # IMAGE URLS
+    # ==========================================================
+    image_urls = []
+
+    for image in data.get("images") or []:
+
+        if (
+            image
+            and image not in image_urls
+        ):
+            image_urls.append(
+                image
+            )
+
+        if len(image_urls) >= 120:  # bounded candidate pool before visual deduplication
+            break
+
+    _emit(
+        log,
+        f"🎯 Source images selected: {len(image_urls)}"
+    )
+
+    first_image = (
+        image_urls[0]
+        if image_urls
+        else None
+    )
+
+    # ==========================================================
+    # AI - RUN ONCE
+    # ==========================================================
+    _emit(
+        log,
+        "✍️ AI description + meta + gender (one call)..."
+    )
+
+    ai_desc, ai_meta, ai_gender = generate_content(
+        title,
+        spec_text,
+        first_image
+    )
+
+    # ==========================================================
+    # GENDER
+    # Priority: real WooCommerce variation form -> strong title words -> AI.
+    # ==========================================================
+    source_gender = data.get("gender_hint")
+    if source_gender in ("Men", "Women", "Unisex"):
+        gender = source_gender
+    else:
+        text_gender = _infer_gender_from_text(title, spec_text)
+        if text_gender in ("Men", "Women"):
+            gender = text_gender
+        elif ai_gender in ("Men", "Women", "Unisex"):
+            gender = ai_gender
+        else:
+            gender = "Unisex"
+
+    if gender not in ("Men", "Women"):
+        gender = "Unisex"
+
+    _emit(
+        log,
+        f"👕 Gender: {gender}"
+    )
+
+    # ==========================================================
+    # DESCRIPTION
+    # ==========================================================
+    description = _format_ai_description(
+        title,
+        ai_desc or "",
+        data.get("desc") or ""
+    )
+
+    meta_description = (
+        ai_meta or ""
+    )
+
+    # ==========================================================
+    # PREPARE IMAGES ONCE
+    # ==========================================================
+    _emit(
+        log,
+        "🖼️ Downloading/resizing images ONCE..."
+    )
+
+    prepared_images = prepare_images(
+        image_urls,
+        log=log
+    )
+
+    _emit(
+        log,
+        f"⚡ Prepared image files: {len(prepared_images)}"
+    )
+
+    # ==========================================================
+    # FINAL PREPARED PRODUCT
+    # ==========================================================
+    return PreparedProduct(
+        source_url=product_url,
+        source_type=source_type,
+        title=title,
+        price=price,
+        description=description,
+        short_description=short_description,
+        spec_text=spec_text,
+        meta_description=meta_description,
+        gender=gender,
+        image_urls=image_urls,
+        prepared_images=prepared_images,
+    )
